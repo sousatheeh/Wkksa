@@ -1,0 +1,419 @@
+name: build-golfbattle-plus
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps
+        run: brew install cmake
+
+      - name: Build Dobby (iOS arm64)
+        run: |
+          set -e
+          git clone --depth 1 --recursive https://github.com/jmpews/Dobby.git /tmp/Dobby
+          cd /tmp/Dobby
+          mkdir -p build-ios && cd build-ios
+          cmake .. \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release
+          make -j$(sysctl -n hw.ncpu)
+          mkdir -p "$GITHUB_WORKSPACE/vendor"
+          find . -name "libdobby.a" -exec cp {} "$GITHUB_WORKSPACE/vendor/" \;
+          find /tmp/Dobby -name "dobby.h" -exec cp {} "$GITHUB_WORKSPACE/vendor/" \;
+
+      - name: Write main.mm
+        run: |
+          cat > main.mm <<'MAINMM'
+          // language: Objective-C++ / C++, file: main.mm
+          // target: iOS 15+, arm64, Golf Battle 2.26.0
+          // goal: Hole in One for Local Player (Cached Array + 0.1s Timer)
+
+          #import <UIKit/UIKit.h>
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          #include <dlfcn.h>
+          #include <string.h>
+          #include <math.h>
+
+          @interface NSNull (SafeFix)
+          - (NSString *)lastPathComponent;
+          @end
+          @implementation NSNull (SafeFix)
+          - (NSString *)lastPathComponent { return @""; }
+          @end
+
+          static NSString *g_logPath = nil;
+          static void SetupLogFile() {
+              NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+              g_logPath = [[paths objectAtIndex:0] stringByAppendingPathComponent:@"Lunar_Log.txt"];
+              [[NSFileManager defaultManager] removeItemAtPath:g_logPath error:nil];
+          }
+
+          static void LogToFile(NSString *format, ...) {
+              va_list args; va_start(args, format);
+              NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+              va_end(args);
+              NSLog(@"[LN] %@", msg);
+              if (!g_logPath) return;
+              NSString *line = [NSString stringWithFormat:@"[LN] %@\n", msg];
+              NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:g_logPath];
+              if (fh) { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [fh closeFile]; }
+              else { [line writeToFile:g_logPath atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+          }
+
+          static bool g_hole_active = false;
+          static dispatch_source_t g_timer = nil;
+          static dispatch_source_t g_refresh_timer = nil;
+          static void* g_cached_ball_array = nullptr; // Cache do Array de Bolas
+
+          namespace il2 {
+              typedef void*  (*domain_get_t)();
+              typedef void** (*domain_get_assemblies_t)(void*, size_t*);
+              typedef void*  (*assembly_get_image_t)(void*);
+              typedef size_t (*image_get_class_count_t)(void*);
+              typedef void*  (*image_get_class_t)(void*, size_t);
+              typedef void*  (*class_get_name_t)(void*);
+              typedef void*  (*class_from_name_t)(void*, const char*, const char*);
+              typedef void*  (*class_get_method_from_name_t)(void*, const char*, int);
+              typedef void*  (*runtime_invoke_t)(void*, void*, void**, void**);
+              typedef void*  (*class_get_type_t)(void*);
+              typedef void*  (*type_get_object_t)(void*);
+
+              static domain_get_t                  domain_get;
+              static domain_get_assemblies_t       domain_get_assemblies;
+              static assembly_get_image_t          assembly_get_image;
+              static image_get_class_count_t       image_get_class_count;
+              static image_get_class_t             image_get_class;
+              static class_get_name_t              class_get_name;
+              static class_from_name_t             class_from_name;
+              static class_get_method_from_name_t  class_get_method_from_name;
+              static runtime_invoke_t              runtime_invoke;
+              static class_get_type_t              class_get_type;
+              static type_get_object_t             type_get_object;
+
+              static bool init() {
+                  domain_get                 = (domain_get_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+                  domain_get_assemblies      = (domain_get_assemblies_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
+                  assembly_get_image         = (assembly_get_image_t)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
+                  image_get_class_count      = (image_get_class_count_t)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
+                  image_get_class            = (image_get_class_t)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
+                  class_get_name             = (class_get_name_t)dlsym(RTLD_DEFAULT, "il2cpp_class_get_name");
+                  class_from_name            = (class_from_name_t)dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
+                  class_get_method_from_name = (class_get_method_from_name_t)dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
+                  runtime_invoke             = (runtime_invoke_t)dlsym(RTLD_DEFAULT, "il2cpp_runtime_invoke");
+                  class_get_type             = (class_get_type_t)dlsym(RTLD_DEFAULT, "il2cpp_class_get_type");
+                  type_get_object            = (type_get_object_t)dlsym(RTLD_DEFAULT, "il2cpp_type_get_object");
+                  return domain_get != nullptr && runtime_invoke != nullptr && class_get_type != nullptr && type_get_object != nullptr;
+              }
+          }
+
+          static void* find_core_image() {
+              if (!il2::domain_get) return nullptr;
+              void* domain = il2::domain_get();
+              size_t n = 0;
+              void** asms = il2::domain_get_assemblies(domain, &n);
+              for (size_t i = 0; i < n; i++) {
+                  void* img = il2::assembly_get_image(asms[i]);
+                  if (!img) continue;
+                  void* goClass = il2::class_from_name(img, "UnityEngine", "GameObject");
+                  if (goClass) return img;
+              }
+              return nullptr;
+          }
+
+          static void* find_class_simple(const char* name) {
+              void* domain = il2::domain_get();
+              size_t n = 0;
+              void** asms = il2::domain_get_assemblies(domain, &n);
+              for (size_t i = 0; i < n; i++) {
+                  void* img = il2::assembly_get_image(asms[i]);
+                  if (!img) continue;
+                  size_t cc = il2::image_get_class_count(img);
+                  for (size_t c = 0; c < cc; c++) {
+                      void* k = il2::image_get_class(img, c);
+                      if (!k) continue;
+                      const char* kn = (const char*)il2::class_get_name(k);
+                      if (kn && strcmp(kn, name) == 0) return k;
+                  }
+              }
+              return nullptr;
+          }
+
+          struct Vector3 { float x, y, z; };
+
+          static void refresh_ball_cache() {
+              if (!il2::init()) return;
+              void* core_img = find_core_image();
+              if (!core_img) return;
+              void* objKlass = il2::class_from_name(core_img, "UnityEngine", "Object");
+              if (!objKlass) return;
+              
+              void* findMethod = il2::class_get_method_from_name(objKlass, "FindObjectsOfType", 1);
+              void* ballKlass = find_class_simple("ClassicGolfBall");
+              if (!ballKlass) ballKlass = find_class_simple("BallPhysics");
+              
+              if (ballKlass && findMethod) {
+                  void* ballType = il2::type_get_object(il2::class_get_type(ballKlass));
+                  void* ballArgs[] = { ballType };
+                  g_cached_ball_array = il2::runtime_invoke(findMethod, NULL, ballArgs, NULL);
+              }
+          }
+
+          static void force_hole() {
+              if (!g_hole_active) return;
+              if (!il2::init()) return;
+              void* core_img = find_core_image();
+              if (!core_img) return;
+              void* compClass = il2::class_from_name(core_img, "UnityEngine", "Component");
+              void* objKlass = il2::class_from_name(core_img, "UnityEngine", "Object");
+              if (!compClass || !objKlass) return;
+              
+              void* get_trans = il2::class_get_method_from_name(compClass, "get_transform", 0);
+              void* transClass = il2::class_from_name(core_img, "UnityEngine", "Transform");
+              void* get_pos = il2::class_get_method_from_name(transClass, "get_position", 0);
+              void* set_pos = il2::class_get_method_from_name(transClass, "set_position", 1);
+              if (!get_trans || !get_pos || !set_pos) return;
+
+              // 1. Garante que o cache de bolas existe
+              if (!g_cached_ball_array) refresh_ball_cache();
+              if (!g_cached_ball_array) return;
+
+              uint32_t ballLen = *(uint32_t*)((uintptr_t)g_cached_ball_array + 0x18);
+              if (ballLen == 0) return;
+
+              // 2. Pega a Câmara
+              void* camKlass = il2::class_from_name(core_img, "UnityEngine", "Camera");
+              void* get_main = il2::class_get_method_from_name(camKlass, "get_main", 0);
+              Vector3 camPos = {0,0,0};
+              if (get_main) {
+                  void* mainCam = il2::runtime_invoke(get_main, NULL, NULL, NULL);
+                  if (mainCam) {
+                      void* camTrans = il2::runtime_invoke(get_trans, mainCam, NULL, NULL);
+                      void* camPosResult = il2::runtime_invoke(get_pos, camTrans, NULL, NULL);
+                      if (camPosResult) memcpy(&camPos, (void*)((uintptr_t)camPosResult + 0x10), sizeof(Vector3));
+                  }
+              }
+
+              // 3. Escolhe a TUA bola (a mais perto da câmera) do cache
+              void* targetBall = nullptr;
+              float minDistToCam = 999999.0f;
+              
+              for (uint32_t i = 0; i < ballLen; i++) {
+                  void* ball = *(void**)((uintptr_t)g_cached_ball_array + 0x20 + (i * 8));
+                  if (!ball || *(uintptr_t*)ball == 0) continue; // Bola destruída
+                  void* bTrans = il2::runtime_invoke(get_trans, ball, NULL, NULL);
+                  void* bPosResult = il2::runtime_invoke(get_pos, bTrans, NULL, NULL);
+                  if (bPosResult) {
+                      Vector3 bPos;
+                      memcpy(&bPos, (void*)((uintptr_t)bPosResult + 0x10), sizeof(Vector3));
+                      float dist = sqrtf(powf(bPos.x - camPos.x, 2) + powf(bPos.y - camPos.y, 2) + powf(bPos.z - camPos.z, 2));
+                      if (dist < minDistToCam) {
+                          minDistToCam = dist;
+                          targetBall = ball;
+                      }
+                  }
+              }
+
+              if (!targetBall) return;
+
+              // Pega Posicao da Tua Bola
+              void* ballTrans = il2::runtime_invoke(get_trans, targetBall, NULL, NULL);
+              void* ballPosResult = il2::runtime_invoke(get_pos, ballTrans, NULL, NULL);
+              Vector3 bPos = {0,0,0};
+              if (ballPosResult) memcpy(&bPos, (void*)((uintptr_t)ballPosResult + 0x10), sizeof(Vector3));
+              
+              // 4. Encontra o Buraco
+              void* findMethod = il2::class_get_method_from_name(objKlass, "FindObjectsOfType", 1);
+              void* holeKlass = find_class_simple("HoleTrigger");
+              if (!holeKlass) holeKlass = find_class_simple("ClassicHole");
+              if (!holeKlass) holeKlass = find_class_simple("Hole");
+              if (!holeKlass) return;
+              
+              void* holeType = il2::type_get_object(il2::class_get_type(holeKlass));
+              void* holeArgs[] = { holeType };
+              void* holeArray = il2::runtime_invoke(findMethod, NULL, holeArgs, NULL);
+              
+              if (!holeArray) return;
+              uint32_t holeLen = *(uint32_t*)((uintptr_t)holeArray + 0x18);
+              if (holeLen == 0) return;
+              
+              void* closestHole = nullptr;
+              float minDist = 999999.0f;
+              
+              for (uint32_t i = 0; i < holeLen; i++) {
+                  void* h = *(void**)((uintptr_t)holeArray + 0x20 + (i * 8));
+                  if (!h) continue;
+                  void* hTrans = il2::runtime_invoke(get_trans, h, NULL, NULL);
+                  void* hPosResult = il2::runtime_invoke(get_pos, hTrans, NULL, NULL);
+                  if (hPosResult) {
+                      Vector3 hPos;
+                      memcpy(&hPos, (void*)((uintptr_t)hPosResult + 0x10), sizeof(Vector3));
+                      float dist = fabs(hPos.y - bPos.y);
+                      if (dist < minDist) {
+                          minDist = dist;
+                          closestHole = h;
+                      }
+                  }
+              }
+              
+              if (!closestHole) return;
+              
+              void* holeTrans = il2::runtime_invoke(get_trans, closestHole, NULL, NULL);
+              void* holePosResult = il2::runtime_invoke(get_pos, holeTrans, NULL, NULL);
+              if (!holePosResult) return;
+
+              Vector3 hPos;
+              memcpy(&hPos, (void*)((uintptr_t)holePosResult + 0x10), sizeof(Vector3));
+              
+              // 5. Teleporta a TUA bola
+              hPos.y += 0.1f;
+              void* setArgs[] = { &hPos };
+              il2::runtime_invoke(set_pos, ballTrans, setArgs, NULL);
+              LogToFile(@"[Hole] Tua bola teleportada!");
+          }
+
+          static void start_hole_timer() {
+              if (g_timer) return;
+              g_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+              dispatch_source_set_timer(g_timer, dispatch_time(DISPATCH_TIME_NOW, 0.1 * NSEC_PER_SEC), 0.1 * NSEC_PER_SEC, 0);
+              dispatch_source_set_event_handler(g_timer, ^{
+                  if (g_hole_active) force_hole();
+              });
+              dispatch_resume(g_timer);
+
+              // Timer para atualizar o cache de bolas a cada 2 segundos (Segurança)
+              g_refresh_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+              dispatch_source_set_timer(g_refresh_timer, dispatch_time(DISPATCH_TIME_NOW, 2.0 * NSEC_PER_SEC), 2.0 * NSEC_PER_SEC, 0);
+              dispatch_source_set_event_handler(g_refresh_timer, ^{
+                  if (g_hole_active) refresh_ball_cache();
+              });
+              dispatch_resume(g_refresh_timer);
+          }
+
+          // === MENU ===
+          @interface LunarMenuWindow : UIWindow
+          @property (nonatomic, strong) UIButton* toggle;
+          @property (nonatomic, strong) UIView*   panel;
+          @end
+
+          @implementation LunarMenuWindow
+          - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+              UIView *hitView = [super hitTest:point withEvent:event];
+              if (hitView == self.toggle || [hitView isDescendantOfView:self.panel]) return hitView;
+              if (hitView == self || hitView == self.rootViewController.view) return nil;
+              return hitView;
+          }
+
+          - (instancetype)init {
+              if ((self = [super initWithFrame:UIScreen.mainScreen.bounds])) {
+                  self.windowLevel = UIWindowLevelAlert + 1;
+                  self.backgroundColor = UIColor.clearColor;
+                  self.rootViewController = [[UIViewController alloc] init];
+                  self.rootViewController.view.backgroundColor = [UIColor clearColor];
+
+                  self.toggle = [UIButton buttonWithType:UIButtonTypeSystem];
+                  self.toggle.frame = CGRectMake(20, 100, 56, 56);
+                  self.toggle.layer.cornerRadius = 28;
+                  self.toggle.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
+                  [self.toggle setTitle:@"L" forState:UIControlStateNormal];
+                  [self.toggle setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+                  [self.toggle addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+                  [self.rootViewController.view addSubview:self.toggle];
+
+                  self.panel = [[UIView alloc] initWithFrame:CGRectMake(20, 170, 260, 180)];
+                  self.panel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.88];
+                  self.panel.layer.cornerRadius = 12;
+                  self.panel.hidden = YES;
+                  [self.rootViewController.view addSubview:self.panel];
+
+                  UIButton *btnOn = [UIButton buttonWithType:UIButtonTypeSystem];
+                  btnOn.frame = CGRectMake(15, 15, 230, 40);
+                  btnOn.backgroundColor = [UIColor colorWithRed:0.2 green:0.7 blue:0.2 alpha:1];
+                  btnOn.layer.cornerRadius = 8;
+                  [btnOn setTitle:@"ATIVAR HOLE IN ONE" forState:UIControlStateNormal];
+                  [btnOn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+                  [btnOn addTarget:self action:@selector(activateHole) forControlEvents:UIControlEventTouchUpInside];
+                  [self.panel addSubview:btnOn];
+
+                  UIButton *btnOff = [UIButton buttonWithType:UIButtonTypeSystem];
+                  btnOff.frame = CGRectMake(15, 65, 230, 40);
+                  btnOff.backgroundColor = [UIColor colorWithRed:0.8 green:0.2 blue:0.2 alpha:1];
+                  btnOff.layer.cornerRadius = 8;
+                  [btnOff setTitle:@"DESATIVAR HOLE IN ONE" forState:UIControlStateNormal];
+                  [btnOff setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+                  [btnOff addTarget:self action:@selector(deactivateHole) forControlEvents:UIControlEventTouchUpInside];
+                  [self.panel addSubview:btnOff];
+                  
+                  UILabel* info = [[UILabel alloc] initWithFrame:CGRectMake(15, 115, 230, 60)];
+                  info.text = @"O cache guarda as bolas. O timer roda a 0.1s sem lag.";
+                  info.numberOfLines = 0;
+                  info.textColor = UIColor.lightGrayColor;
+                  info.font = [UIFont systemFontOfSize:11];
+                  [self.panel addSubview:info];
+              }
+              return self;
+          }
+          - (void)togglePanel { self.panel.hidden = !self.panel.hidden; }
+          - (void)activateHole { 
+              g_hole_active = true; 
+              refresh_ball_cache(); // Força a atualização inicial
+              LogToFile(@"[Hole] ON");
+              dispatch_async(dispatch_get_main_queue(), ^{ force_hole(); });
+          }
+          - (void)deactivateHole { g_hole_active = false; LogToFile(@"[Hole] OFF"); }
+          @end
+
+          __attribute__((constructor))
+          static void on_load() {
+              SetupLogFile();
+              LogToFile(@"loaded");
+              
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  start_hole_timer();
+              });
+
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 11 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  static LunarMenuWindow* menu = nil;
+                  menu = [[LunarMenuWindow alloc] init];
+                  menu.hidden = NO;
+                  LogToFile(@"menu ready");
+              });
+          }
+          MAINMM
+
+      - name: Compile dylib (xcrun)
+        run: |
+          set -e
+          xcrun -sdk iphoneos clang++ \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc \
+            -fblocks \
+            -std=c++17 \
+            -Ivendor -I. \
+            -dynamiclib -o golfcheat.dylib \
+            main.mm \
+            vendor/libdobby.a \
+            -framework Foundation \
+            -framework UIKit \
+            -Wl,-undefined,dynamic_lookup
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: golfbattle-plus-build
+          path: golfcheat.dylib
+          retention_days: 30
